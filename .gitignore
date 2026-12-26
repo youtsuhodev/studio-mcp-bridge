@@ -1,0 +1,3 @@
+# Local backups: they contain personal paths
+sauvegardes/
+__pycache__/

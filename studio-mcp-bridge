@@ -1,0 +1,1241 @@
+#!/usr/bin/env python3
+"""Pont MCP partagé pour Roblox Studio sous Linux (Vinegar/Wine).
+
+Problème : chaque session d'IA lance son propre StudioMCP.exe ; un seul peut
+écouter sur le port 13469 (où le plugin Studio se connecte), les autres sont
+muets, et quand la session propriétaire se ferme Studio perd le lien.
+
+Solution : UN seul StudioMCP.exe, géré par un démon persistant. Chaque session
+lance ce script en mode client (stdio) qui relaie vers le démon via un socket
+Unix. Le démon réécrit les ids JSON-RPC pour multiplexer les sessions.
+
+  studio-mcp-bridge            mode client (ce que l'IA lance)
+  studio-mcp-bridge --ui       interface de contrôle dans le navigateur
+  studio-mcp-bridge --status   état détaillé (--json pour les scripts)
+  studio-mcp-bridge --start    démarre le démon
+  studio-mcp-bridge --stop     arrête le démon et StudioMCP, sans relance
+  studio-mcp-bridge --restart  redémarre le démon ; les sessions reviennent seules
+  studio-mcp-bridge --daemon   démon (lancé automatiquement)
+
+Bibliothèque standard uniquement, Python 3.9 ou plus récent.
+"""
+import asyncio, fcntl, glob, hmac, http.server, json, os, secrets, shutil, signal
+import socket, stat, subprocess, sys, threading, time, webbrowser
+
+VERSION = "2.0.0"
+ENV = "STUDIO_MCP_BRIDGE_"
+FR = (os.environ.get(ENV + "LANG") or os.environ.get("LC_ALL")
+      or os.environ.get("LC_MESSAGES") or os.environ.get("LANG") or "").lower().startswith("fr")
+
+
+def T(fr, en):
+    return fr if FR else en
+
+
+def reglage(nom, defaut):
+    """Durée en secondes, modifiable par variable d'environnement."""
+    try:
+        return float(os.environ[ENV + nom])
+    except (KeyError, ValueError):
+        return float(defaut)
+
+
+READY_TIMEOUT = reglage("READY_TIMEOUT", 60)      # attente max de StudioMCP par appel
+INIT_TIMEOUT = reglage("INIT_TIMEOUT", 120)       # StudioMCP lancé mais muet -> relance
+PING_INTERVAL = reglage("PING_INTERVAL", 30)
+PING_TIMEOUT = reglage("PING_TIMEOUT", 90)        # StudioMCP figé -> relance
+CALL_TIMEOUT = reglage("CALL_TIMEOUT", 900)       # appel sans réponse ; 0 = jamais
+UNREACHABLE = reglage("UNREACHABLE", 15)          # démon injoignable -> erreur claire
+LOG_MAX = int(reglage("LOG_MAX", 5 * 1024 * 1024))
+LIMIT = 64 * 1024 * 1024                          # plus grosse réponse de StudioMCP
+LIMIT_RELAIS = 8 * LIMIT                          # réencodée, elle peut grossir
+
+
+def dossier_execution():
+    xdg = os.environ.get("XDG_RUNTIME_DIR")
+    if xdg:
+        try:
+            os.makedirs(xdg, mode=0o700, exist_ok=True)
+            return xdg
+        except OSError:
+            pass
+    d = f"/tmp/studio-mcp-{os.getuid()}"
+    os.makedirs(d, mode=0o700, exist_ok=True)
+    st = os.lstat(d)         # /tmp est partagé : refuser un dossier posé par un autre
+    if not stat.S_ISDIR(st.st_mode) or st.st_uid != os.getuid():
+        raise SystemExit(T(f"{d} ne t'appartient pas, arrêt.", f"{d} is not yours, aborting."))
+    os.chmod(d, 0o700)
+    return d
+
+
+RUNTIME = dossier_execution()
+SOCK = os.path.join(RUNTIME, "studio-mcp-bridge.sock")
+PIDFILE = os.path.join(RUNTIME, "studio-mcp-bridge.pid")
+ARRET = SOCK + ".stopped"    # posé par --stop : les sessions ne relancent pas le démon
+LOG = os.path.expanduser("~/.cache/studio-mcp-bridge.log")
+
+
+# ------------------------------------------------------ recherche de Studio ---
+def trouver_vinegar():
+    """(dossier de données, installé en Flatpak ?)"""
+    flatpak = os.path.expanduser("~/.var/app/org.vinegarhq.Vinegar/data/vinegar")
+    force = os.environ.get(ENV + "VINEGAR")
+    if force:
+        force = os.path.abspath(os.path.expanduser(force))
+        return force, "/.var/app/org.vinegarhq.Vinegar/" in force
+    natif = os.path.join(os.environ.get("XDG_DATA_HOME")
+                         or os.path.expanduser("~/.local/share"), "vinegar")
+    for d, f in ((flatpak, True), (natif, False)):
+        if glob.glob(f"{glob.escape(d)}/versions/version-*/StudioMCP.exe"):
+            return d, f
+    return flatpak, True
+
+
+def child_cmd():
+    """Commande de lancement, avec la version de Studio réellement installée
+    (le dossier version-* change à chaque mise à jour de Studio)."""
+    if os.environ.get(ENV + "CHILD"):                  # tests : faux StudioMCP
+        return json.loads(os.environ[ENV + "CHILD"])
+    vinegar, flatpak = trouver_vinegar()
+    exes = glob.glob(f"{glob.escape(vinegar)}/versions/version-*/StudioMCP.exe")
+    if not exes:
+        raise FileNotFoundError(T(
+            f"aucun StudioMCP.exe dans {vinegar}/versions : lance Studio une fois avec Vinegar",
+            f"no StudioMCP.exe in {vinegar}/versions: start Studio once with Vinegar"))
+    exe = max(exes, key=os.path.getmtime)
+    wine = f"{vinegar}/kombucha/bin/wine"
+    if not flatpak and not os.path.exists(wine):
+        wine = shutil.which("wine") or wine
+    tete = (["flatpak", "run", "--die-with-parent", "--command=env", "org.vinegarhq.Vinegar"]
+            if flatpak else ["env"])
+    return tete + [
+        # Préfixe SÉPARÉ de celui de Studio : les sandboxes Vinegar partagent /tmp,
+        # donc même préfixe = même wineserver vu depuis deux espaces de PID
+        # différents -> le wineserver signale les mauvais PID et Studio se fige.
+        f"WINEPREFIX={vinegar}/prefixes/studiomcp",
+        "WINEDEBUG=-all",
+        wine,
+        "Z:" + exe.replace("/", "\\"),
+    ]
+
+
+def tuer_orphelins(vinegar):
+    """Un StudioMCP resté d'un pont précédent garde son wineserver, donc le
+    port 13469 : le nouveau s'y raccroche et Studio ne se connecte jamais. Ne
+    vise que les bacs à sable du préfixe réservé au pont, jamais ceux de Studio."""
+    cible = f"WINEPREFIX={vinegar}/prefixes/studiomcp".encode()
+    vises = []
+    for p in glob.glob("/proc/[0-9]*/cmdline"):
+        try:
+            with open(p, "rb") as f:
+                argv = f.read().split(b"\0")
+            if os.path.basename(argv[0]) == b"bwrap" and cible in argv:
+                os.kill(int(p.split("/")[2]), signal.SIGKILL)
+                vises.append(os.path.dirname(p))
+        except OSError:
+            pass
+    fin = time.monotonic() + 3
+    while any(map(os.path.exists, vises)) and time.monotonic() < fin:
+        time.sleep(0.05)
+    return len(vises)
+
+
+def studio_ouvert():
+    for p in glob.glob("/proc/[0-9]*/cmdline"):
+        try:
+            with open(p, "rb") as f:
+                if b"RobloxStudioBeta.exe" in f.read(4096).split(b"\0")[0]:
+                    return True
+        except OSError:
+            pass
+    return False
+
+
+# ----------------------------------------------------------------- journal ---
+def log(*a):
+    try:
+        with open(LOG, "a") as f:
+            print(time.strftime("%Y-%m-%d %H:%M:%S"), *a, file=f, flush=True)
+    except OSError:
+        pass                 # disque plein : le pont doit continuer
+
+
+def tourner_log():
+    """Copie puis vide : StudioMCP garde le fichier ouvert, on ne peut pas le
+    renommer sous ses pieds."""
+    try:
+        if os.path.getsize(LOG) > LOG_MAX:
+            shutil.copyfile(LOG, LOG + ".1")
+            os.truncate(LOG, 0)
+    except OSError:
+        pass
+
+
+def fin_log(n=200):
+    try:
+        with open(LOG, "rb") as f:
+            f.seek(max(0, os.path.getsize(LOG) - 256 * 1024))
+            lignes = f.read().replace(b"\0", b"").decode("utf-8", "replace").splitlines()
+        return "\n".join(lignes[-n:])
+    except OSError:
+        return ""
+
+
+# ---------------------------------------------------------------- messages ---
+def erreur(mid, texte, code=-32000):
+    return {"jsonrpc": "2.0", "id": mid, "error": {"code": code, "message": texte}}
+
+
+def perdu(method, cause):
+    """Réponse à un appel DÉJÀ envoyé. Un outil a pu agir dans Studio : ne
+    surtout pas inviter à le rejouer à l'aveugle."""
+    if method == "tools/call":
+        return cause + T(
+            ". L'action a peut-être été exécutée : vérifie l'état de Studio avant de recommencer.",
+            ". The action may already have run: check the state of Studio before trying again.")
+    return cause + T(", réessaie.", ", try again.")
+
+
+def pas_envoye(cause):
+    return cause + T(". L'appel n'a pas été exécuté, tu peux réessayer.",
+                     ". The call was not run, you can safely try again.")
+
+
+def dico(x):
+    return x if isinstance(x, dict) else {}
+
+
+# ----------------------------------------------------------------- démon ---
+class Client:
+    """Une session d'IA."""
+    def __init__(self, writer):
+        self.w = writer
+        self.tasks = set()       # requêtes en attente de StudioMCP
+        self.init = None         # params de son initialize (None : pas une session)
+        self.pret = False        # a reçu la réponse à initialize
+        self.depuis = time.time()
+        self.appels = 0
+        self.attente = 0         # appels retenus tant que StudioMCP n'est pas prêt
+
+    def send(self, msg):
+        try:
+            self.w.write((json.dumps(msg) + "\n").encode())
+        except Exception:
+            pass
+
+
+class Interne:
+    """Appel fait par le pont lui-même : la réponse va dans un futur."""
+    def __init__(self):
+        self.f = asyncio.get_running_loop().create_future()
+
+    def send(self, msg):
+        if not self.f.done():
+            self.f.set_result(msg)
+
+
+class Appel:
+    def __init__(self, client, oid, method, token=None):
+        self.client, self.oid, self.method, self.token = client, oid, method, token
+        self.vu = time.monotonic()       # dernier signe de vie (envoi ou progression)
+
+
+class Bridge:
+    def __init__(self):
+        self.proc = None
+        self.next_id = 1
+        self.pending = {}        # id interne -> Appel
+        self.srv = {}            # id donné au client -> (client, id de StudioMCP)
+        self.clients = set()
+        self.init_params = None  # params du premier initialize reçu
+        self.init_result = None  # réponse mise en cache
+        self.init_waiters = []   # (client, id) en attente de l'init
+        self.init_id = None
+        self.init_envoi = None
+        self.ready = asyncio.Event()
+        self.debut = time.time()
+        self.etat = "starting"   # starting, waiting, ready, retrying
+        self.derniere_erreur = None
+        self.pret_depuis = None
+        self.lancements = 0
+        self.initialisations = 0
+        self.total = 0
+        self.exe = None
+        self.studios = (0.0, None)
+        self.vu = 0.0            # dernier message de StudioMCP
+
+    def nouvel_id(self):
+        self.next_id += 1
+        return self.next_id - 1
+
+    def sessions(self):
+        return [c for c in self.clients if c.init is not None]
+
+    # --- processus StudioMCP ---
+    async def child_loop(self):
+        attente = 3
+        while True:
+            self.ready.clear()
+            self.init_result = self.init_id = self.init_envoi = None
+            self.etat = "starting"
+            log("lancement de StudioMCP.exe")
+            try:
+                cmd = child_cmd()
+                if not os.environ.get(ENV + "CHILD"):
+                    n = await asyncio.to_thread(tuer_orphelins, trouver_vinegar()[0])
+                    if n:
+                        log(f"{n} processus StudioMCP orphelins arrêtés")
+                self.exe = cmd[-1]
+                with open(LOG, "a") as err:
+                    self.proc = await asyncio.create_subprocess_exec(
+                        *cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                        stderr=err, limit=LIMIT, start_new_session=True)
+            except (OSError, ValueError) as e:   # ex. Studio en pleine mise à jour
+                self.echec(str(e))
+                log("lancement impossible, nouvel essai dans 3 s :", e)
+                await asyncio.sleep(3)
+                continue
+            self.lancements += 1
+            proc = self.proc
+            garde = asyncio.create_task(self.surveiller(proc))
+            cause, avant = None, self.initialisations
+            try:
+                if self.init_params is None:
+                    self.etat = "waiting"        # StudioMCP attend une première session
+                else:
+                    self.send_init()
+                while line := await proc.stdout.readline():
+                    self.from_child(line)
+            except Exception as e:
+                cause = str(e)
+                log("erreur lecture StudioMCP, relance :", e)
+            finally:
+                garde.cancel()
+            a_marche = self.initialisations > avant
+            self.ready.clear()
+            await self.tuer(proc, delai=0 if cause else 2)
+            attente = 3 if a_marche else min(attente * 2, 15)
+            self.echec(cause or self.derniere_erreur if self.etat == "retrying" else
+                       cause or T(f"StudioMCP s'est arrêté (code {proc.returncode})",
+                                  f"StudioMCP exited (code {proc.returncode})"))
+            log(f"StudioMCP terminé (code {proc.returncode}), relance dans {attente} s")
+            appels, self.pending = self.pending, {}
+            for a in appels.values():
+                a.client.send(erreur(a.oid, perdu(a.method, T("StudioMCP a redémarré",
+                                                              "StudioMCP restarted"))))
+            for sid, (c, _) in self.srv.items():
+                c.send({"jsonrpc": "2.0", "method": "notifications/cancelled",
+                        "params": {"requestId": sid}})
+            self.srv.clear()
+            await asyncio.sleep(attente)
+
+    def echec(self, texte):
+        self.etat, self.derniere_erreur, self.pret_depuis = "retrying", texte, None
+
+    async def tuer(self, proc, delai=0):
+        """Attend la fin de StudioMCP, puis l'impose. On regarde returncode :
+        proc.wait() peut ne jamais finir si un tube reste ouvert."""
+        for sig, duree in ((None, delai), (signal.SIGTERM, 3), (signal.SIGKILL, 3)):
+            if proc.returncode is not None:
+                return
+            if sig is not None:
+                try:
+                    os.killpg(proc.pid, sig)
+                except ProcessLookupError:
+                    pass
+            fin = time.monotonic() + duree
+            while proc.returncode is None and time.monotonic() < fin:
+                await asyncio.sleep(0.05)
+
+    async def surveiller(self, proc):
+        """Relance un StudioMCP muet ou figé, et libère les appels perdus."""
+        ping = None              # (id, heure d'envoi)
+        repond = False           # a déjà répondu à un ping : sinon on ne juge pas
+        dernier = time.monotonic()
+        pas = min(1.0, INIT_TIMEOUT / 4, PING_INTERVAL / 2)
+        while True:
+            await asyncio.sleep(pas)
+            t = time.monotonic()
+            tourner_log()
+            fige = None
+            if self.init_envoi and not self.ready.is_set() and t - self.init_envoi > INIT_TIMEOUT:
+                fige = T("StudioMCP ne répond pas au démarrage",
+                         "StudioMCP did not answer at startup")
+            if ping and ping[0].f.done():
+                ping, repond = None, True
+            if ping and repond and t - max(ping[1], self.vu) > PING_TIMEOUT:
+                fige = T("StudioMCP était figé", "StudioMCP was frozen")
+            if fige:
+                log(fige + ", relance")
+                self.echec(fige)
+                self.ready.clear()
+                await self.tuer(proc)
+                return
+            if self.ready.is_set() and not ping and t - dernier > PING_INTERVAL:
+                ping, dernier = (Interne(), t), t
+                iid = self.nouvel_id()
+                self.pending[iid] = Appel(ping[0], iid, "ping")
+                self.poster({"jsonrpc": "2.0", "id": iid, "method": "ping"})
+            if CALL_TIMEOUT:
+                for iid, a in list(self.pending.items()):
+                    if (isinstance(a.client, Client) and t - a.vu > CALL_TIMEOUT
+                            and not any(c is a.client for c, _ in self.srv.values())):
+                        del self.pending[iid]
+                        self.poster({"jsonrpc": "2.0", "method": "notifications/cancelled",
+                                     "params": {"requestId": iid, "reason": "timeout"}})
+                        a.client.send(erreur(a.oid, perdu(a.method, T(
+                            f"Pas de réponse de Studio après {CALL_TIMEOUT:.0f} s",
+                            f"No answer from Studio after {CALL_TIMEOUT:.0f} s"))))
+
+    def poster(self, msg):
+        """Vrai si le message a été remis à StudioMCP."""
+        p = self.proc
+        if p is None or p.returncode is not None or p.stdin.is_closing():
+            return False
+        try:
+            p.stdin.write((json.dumps(msg) + "\n").encode())
+            return True
+        except (OSError, RuntimeError) as e:
+            log("écriture vers StudioMCP impossible :", e)
+            return False
+
+    async def to_child(self, msg):
+        """Comme poster, mais ralentit la session si StudioMCP ne suit pas.
+        Un StudioMCP mort ne doit pas faire tomber la session qui écrivait."""
+        if not self.poster(msg):
+            return False
+        try:
+            await self.proc.stdin.drain()
+        except (OSError, RuntimeError) as e:
+            log("écriture vers StudioMCP impossible :", e)   # child_loop répondra
+        return True
+
+    def send_init(self):
+        self.init_id = f"bridge-init-{self.nouvel_id()}"
+        self.etat = "starting"
+        if self.poster({"jsonrpc": "2.0", "id": self.init_id,
+                        "method": "initialize", "params": self.init_params}):
+            self.init_envoi = time.monotonic()
+
+    def from_child(self, line):
+        self.vu = time.monotonic()
+        try:
+            msg = json.loads(line)
+        except ValueError:
+            log("ligne non-JSON de StudioMCP:", line[:200])
+            return
+        for m in msg if isinstance(msg, list) else [msg]:
+            if isinstance(m, dict):
+                self.un_message(m)
+            else:
+                log("message inattendu de StudioMCP ignoré :", str(m)[:200])
+
+    def un_message(self, msg):
+        method, mid = msg.get("method"), msg.get("id")
+        if method is None:                                    # réponse
+            if mid is None or isinstance(mid, (dict, list)):
+                return
+            if mid == self.init_id:
+                self.fin_init(msg)
+                return
+            a = self.pending.pop(mid, None)
+            if a:
+                a.client.send({**msg, "id": a.oid})
+        elif mid is not None:                                 # requête serveur -> client
+            self.requete_serveur(msg)
+        else:
+            self.notification(msg)
+
+    def fin_init(self, msg):
+        attente, self.init_waiters = self.init_waiters, []
+        if "result" not in msg:
+            log("StudioMCP refuse l'initialisation :", str(msg.get("error"))[:300])
+            self.derniere_erreur = str(dico(msg.get("error")).get("message"))
+            self.init_params = self.init_id = self.init_envoi = None
+            self.etat = "waiting"
+            for c, oid in attente:
+                c.send({**msg, "id": oid})
+            return
+        res = dico(msg["result"])
+        # Le pont prévient lui-même les sessions quand StudioMCP redémarre.
+        caps = dict(dico(res.get("capabilities")))
+        for k in ("tools", "resources", "prompts"):
+            if isinstance(caps.get(k), dict):
+                caps[k] = {**caps[k], "listChanged": True}
+        self.init_result = {**msg, "result": {**res, "capabilities": caps}}
+        self.poster({"jsonrpc": "2.0", "method": "notifications/initialized"})
+        self.ready.set()
+        self.etat, self.derniere_erreur, self.pret_depuis = "ready", None, time.time()
+        self.studios = (0.0, None)
+        log("StudioMCP initialisé")
+        self.initialisations += 1
+        if self.initialisations > 1:     # peut-être une autre version de Studio
+            for c in self.sessions():
+                if c.pret:
+                    for m in listes_changees(caps):
+                        c.send(m)
+        for c, oid in attente:
+            self.repondre_init(c, oid)
+
+    def repondre_init(self, c, oid):
+        """Chaque session garde la version de protocole qu'elle a demandée si
+        elle est plus ancienne ; sinon celle négociée avec StudioMCP."""
+        res = self.init_result["result"]
+        voulu, v = dico(c.init).get("protocolVersion"), res.get("protocolVersion")
+        if voulu in ("2024-11-05", "2025-03-26", "2025-06-18") and isinstance(v, str) and voulu < v:
+            res = {**res, "protocolVersion": voulu}
+        c.pret = True
+        c.send({**self.init_result, "id": oid, "result": res})
+
+    def requete_serveur(self, msg):
+        """Demande de StudioMCP à l'IA (ex. confirmation). Rien n'indique quelle
+        session est visée : on ne transmet que s'il n'y a aucun doute."""
+        method, mid = msg["method"], msg["id"]
+        if method == "ping":
+            self.poster({"jsonrpc": "2.0", "id": mid, "result": {}})
+            return
+        capacite = {"elicitation/create": "elicitation", "sampling/createMessage": "sampling",
+                    "roots/list": "roots"}.get(method)
+        s = self.sessions()
+        actives = {a.client for a in self.pending.values() if a.method == "tools/call"}
+        cibles = [c for c in s if c in actives] or (s if method == "roots/list" else [])
+        if (capacite is None or len(cibles) != 1
+                or capacite not in dico(cibles[0].init.get("capabilities"))):
+            self.poster(erreur(mid, T("non supporté par le pont", "not supported by the bridge"),
+                               -32601))
+            return
+        sid = f"srv-{self.nouvel_id()}"
+        self.srv[sid] = (cibles[0], mid)
+        cibles[0].send({**msg, "id": sid})
+
+    def notification(self, msg):
+        method, p = msg["method"], dico(msg.get("params"))
+        if method == "notifications/progress":               # à la seule session concernée
+            a = self.pending.get(p.get("progressToken")) if isinstance(
+                p.get("progressToken"), int) else None
+            if a and a.token is not None:
+                a.vu = time.monotonic()
+                a.client.send({**msg, "params": {**p, "progressToken": a.token}})
+            return
+        if method == "notifications/cancelled":
+            for sid, (c, oid) in list(self.srv.items()):
+                if oid == p.get("requestId"):
+                    del self.srv[sid]
+                    c.send({**msg, "params": {**p, "requestId": sid}})
+            return
+        for c in self.sessions():
+            if c.pret:
+                c.send(msg)
+
+    # --- clients (sessions d'IA) ---
+    async def handle_client(self, reader, writer):
+        c = Client(writer)
+        self.clients.add(c)
+        try:
+            while line := await reader.readline():
+                try:
+                    msg = json.loads(line)
+                except ValueError:
+                    continue
+                for m in msg if isinstance(msg, list) else [msg]:
+                    if isinstance(m, dict):
+                        await self.from_client(c, m)
+        except Exception as e:
+            log("erreur client:", repr(e))
+        finally:
+            self.clients.discard(c)
+            for t in list(c.tasks):
+                t.cancel()
+            for iid in [k for k, a in self.pending.items() if a.client is c]:
+                del self.pending[iid]
+            for sid in [k for k, (cc, _) in self.srv.items() if cc is c]:
+                self.poster(erreur(self.srv.pop(sid)[1], T("session fermée", "session closed")))
+            self.init_waiters = [(cc, o) for cc, o in self.init_waiters if cc is not c]
+            writer.close()
+            if c.init is not None:
+                log(f"session déconnectée ({len(self.sessions())} restantes)")
+
+    def en_tache(self, c, coro):
+        # Attendre à part : la lecture des messages suivants (dont initialize)
+        # ne doit jamais être bloquée.
+        t = asyncio.create_task(coro)
+        c.tasks.add(t)
+        t.add_done_callback(c.tasks.discard)
+
+    async def from_client(self, c, msg):
+        method, mid = msg.get("method"), msg.get("id")
+        params = dico(msg.get("params"))
+        if method == "initialize":
+            nouvelle = c.init is None
+            c.init = params
+            if nouvelle:
+                log(f"session connectée ({len(self.sessions())} au total)")
+            if self.init_params is None:
+                self.init_params = params
+                self.send_init()
+            if self.init_result is not None:
+                self.repondre_init(c, mid)
+            else:
+                self.init_waiters.append((c, mid))
+                self.en_tache(c, self.init_trop_long(c, mid))
+            return
+        if method is None:                                   # réponse à StudioMCP
+            route = self.srv.pop(mid, None) if isinstance(mid, str) else None
+            if route:
+                self.poster({**msg, "id": route[1]})
+            return
+        if method == "notifications/initialized":
+            return                                           # déjà géré par le pont
+        if mid is None:                                      # notification client
+            if method == "notifications/cancelled":
+                for iid, a in list(self.pending.items()):
+                    if a.client is c and a.oid == params.get("requestId"):
+                        del self.pending[iid]
+                        await self.to_child({**msg, "params": {**params, "requestId": iid}})
+                        break
+                return
+            await self.to_child(msg)
+            return
+        if method == "server/discover":
+            # Sonde envoyée par Claude AVANT initialize. Le pont ne parle que le
+            # protocole à initialize : répondre tout de suite, sinon Claude
+            # abandonne au bout de 30 s et il faut refaire /mcp à la main.
+            c.send(erreur(mid, method, -32601))
+            return
+        if method == "ping":
+            c.send({"jsonrpc": "2.0", "id": mid, "result": {}})
+            return
+        if method == "bridge/status":
+            self.en_tache(c, self.repondre_etat(c, mid))
+            return
+        if method == "bridge/restart-studiomcp":
+            c.send({"jsonrpc": "2.0", "id": mid, "result": {}})
+            if self.proc and self.proc.returncode is None:
+                log("relance de StudioMCP demandée")
+                self.echec(T("relance demandée", "restart requested"))
+                self.ready.clear()
+                await self.tuer(self.proc)
+            return
+        c.appels += 1
+        self.total += 1
+        if self.ready.is_set():
+            await self.forward(c, msg)
+        else:
+            self.en_tache(c, self.wait_and_forward(c, msg))
+
+    def pas_pret(self):
+        return T("StudioMCP n'est pas prêt", "StudioMCP is not ready") + (
+            f" ({self.derniere_erreur})" if self.derniere_erreur else "")
+
+    async def init_trop_long(self, c, mid):
+        await asyncio.sleep(READY_TIMEOUT)
+        if (c, mid) in self.init_waiters:
+            self.init_waiters.remove((c, mid))
+            c.send(erreur(mid, pas_envoye(self.pas_pret())))
+
+    async def wait_and_forward(self, c, msg):
+        c.attente += 1
+        try:
+            await asyncio.wait_for(self.ready.wait(), READY_TIMEOUT)
+        except asyncio.TimeoutError:
+            c.send(erreur(msg["id"], pas_envoye(self.pas_pret())))
+            return
+        finally:
+            c.attente -= 1
+        await self.forward(c, msg)
+
+    async def forward(self, c, msg):
+        iid = self.nouvel_id()
+        params = dico(msg.get("params"))
+        meta = dico(params.get("_meta"))
+        token = meta.get("progressToken")
+        if token is not None:    # deux sessions peuvent choisir le même jeton
+            msg = {**msg, "params": {**params, "_meta": {**meta, "progressToken": iid}}}
+        self.pending[iid] = Appel(c, msg["id"], msg["method"], token)
+        if not await self.to_child({**msg, "id": iid}) and self.pending.pop(iid, None):
+            c.send(erreur(msg["id"], pas_envoye(T("StudioMCP redémarre",
+                                                  "StudioMCP is restarting"))))
+
+    # --- état ---
+    async def lister_studios(self):
+        """Places ouvertes dans Studio, ou None si StudioMCP ne le dit pas."""
+        if not self.ready.is_set():
+            return None
+        t = time.monotonic()
+        if self.studios[0] and t - self.studios[0] < 10:
+            return self.studios[1]
+        res, i, iid = None, Interne(), self.nouvel_id()
+        self.pending[iid] = Appel(i, iid, "tools/call")
+        self.poster({"jsonrpc": "2.0", "id": iid, "method": "tools/call",
+                     "params": {"name": "list_roblox_studios", "arguments": {}}})
+        try:
+            r = await asyncio.wait_for(i.f, 3)
+            d = json.loads(r["result"]["content"][0]["text"])
+            res = [str(s.get("name")) for s in d["studios"]]
+        except (asyncio.TimeoutError, LookupError, TypeError, ValueError, AttributeError):
+            pass
+        self.pending.pop(iid, None)
+        self.studios = (t, res)
+        return res
+
+    async def repondre_etat(self, c, mid):
+        studios = await self.lister_studios()
+        s = []
+        for x in sorted(self.sessions(), key=lambda x: x.depuis):
+            info = dico(x.init.get("clientInfo"))
+            s.append({"name": str(info.get("name") or "?"), "version": str(info.get("version") or ""),
+                      "since": x.depuis, "calls": x.appels,
+                      "pending": sum(a.client is x for a in self.pending.values()) + x.attente})
+        c.send({"jsonrpc": "2.0", "id": mid, "result": {
+            "running": True, "version": VERSION, "pid": os.getpid(), "since": self.debut,
+            "studiomcp": {"state": self.etat, "since": self.pret_depuis, "error": self.derniere_erreur,
+                          "starts": self.lancements, "exe": self.exe},
+            "studio": {"running": await asyncio.to_thread(studio_ouvert), "places": studios},
+            "sessions": s, "calls": self.total}})
+
+
+def listes_changees(caps):
+    return [{"jsonrpc": "2.0", "method": f"notifications/{k}/list_changed"}
+            for k in ("tools", "resources", "prompts") if k in dico(caps)]
+
+
+async def daemon_main():
+    # Un seul démon : verrou exclusif gardé ouvert toute la vie du process.
+    global _lock
+    _lock = open(SOCK + ".lock", "w")
+    for essai in range(10):      # --status prend ce verrou un instant
+        try:
+            fcntl.flock(_lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            break
+        except OSError:
+            await asyncio.sleep(0.1)
+    else:
+        return  # un autre démon tourne déjà
+    b = Bridge()
+    if os.path.lexists(SOCK):
+        os.unlink(SOCK)
+    loop = asyncio.get_running_loop()
+    stop = asyncio.Event()
+    for s in (signal.SIGTERM, signal.SIGINT):
+        loop.add_signal_handler(s, stop.set)
+    with open(PIDFILE, "w") as f:
+        f.write(str(os.getpid()))
+    ancien = os.umask(0o177)
+    server = await asyncio.start_unix_server(b.handle_client, SOCK, limit=LIMIT_RELAIS)
+    os.umask(ancien)
+    tourner_log()
+    log(f"démon {VERSION} démarré pid={os.getpid()}")
+    child = asyncio.create_task(b.child_loop())
+    arret = asyncio.create_task(stop.wait())
+    await asyncio.wait([child, arret], return_when=asyncio.FIRST_COMPLETED)
+    if child.done():             # ne doit jamais arriver : repartir de zéro
+        log("erreur interne du démon :", repr(child.exception()))
+    child.cancel()
+    server.close()
+    for p in (SOCK, PIDFILE):
+        try:
+            os.unlink(p)
+        except FileNotFoundError:
+            pass
+    if b.proc:
+        await b.tuer(b.proc)     # libérer le port avant de rendre le verrou
+    log("démon arrêté")
+    os._exit(0)                  # ne pas attendre les sessions encore connectées
+
+
+# ---------------------------------------------------------------- client ---
+class Arrete(ConnectionError):
+    """L'utilisateur a arrêté le pont : ne pas le relancer dans son dos."""
+
+
+def connect():
+    s = socket.socket(socket.AF_UNIX)
+    try:
+        s.connect(SOCK)
+    except OSError:
+        s.close()
+        raise
+    return s
+
+
+def ensure_daemon():
+    try:
+        return connect()
+    except OSError:
+        pass
+    # Verrou de démarrage : un seul client lance le démon, les autres attendent.
+    with open(SOCK + ".spawn", "w") as sl:
+        fcntl.flock(sl, fcntl.LOCK_EX)
+        try:
+            return connect()
+        except OSError:
+            pass
+        if os.path.exists(ARRET):
+            raise Arrete(T("le pont a été arrêté par l'utilisateur (studio-mcp-bridge --start "
+                           "pour le relancer)",
+                           "the bridge was stopped by the user (studio-mcp-bridge --start "
+                           "to start it again)"))
+        with open(LOG, "a") as err:
+            subprocess.Popen([sys.executable, os.path.abspath(__file__), "--daemon"],
+                             stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                             stderr=err, start_new_session=True)
+        for _ in range(100):
+            time.sleep(0.1)
+            try:
+                return connect()
+            except OSError:
+                pass
+    raise ConnectionError(T(f"le démon du pont ne démarre pas (voir {LOG})",
+                            f"the bridge daemon does not start (see {LOG})"))
+
+
+async def client_main():
+    """Relais stdio <-> démon. Si le démon disparaît, le client reste en vie,
+    le relance ou s'y reconnecte et rejoue initialize : l'IA ne voit qu'une
+    erreur sur les appels en cours, jamais une coupure."""
+    oublier(ARRET)               # une nouvelle session réveille un pont arrêté
+    loop = asyncio.get_running_loop()
+    stdin = asyncio.StreamReader(limit=LIMIT_RELAIS)
+    await loop.connect_read_pipe(lambda: asyncio.StreamReaderProtocol(stdin), sys.stdin)
+    link = None                  # écrivain vers le démon
+    linked = asyncio.Event()
+    panne = None                 # pourquoi le démon est injoignable
+    init = None                  # initialize de l'IA, à rejouer
+    inflight = {}                # id -> méthode (requêtes sans réponse)
+
+    def ecrire(data):
+        try:
+            sys.stdout.buffer.write(data)
+            sys.stdout.buffer.flush()
+        except BrokenPipeError:
+            os._exit(0)          # l'IA est partie
+
+    def emit(msg):
+        ecrire((json.dumps(msg) + "\n").encode())
+
+    async def up():
+        nonlocal init
+        while line := await stdin.readline():
+            try:
+                msg = json.loads(line)
+            except ValueError:
+                continue
+            for m in msg if isinstance(msg, list) else [msg]:
+                if isinstance(m, dict):
+                    await un(m)
+
+    async def un(m):
+        nonlocal init
+        mid, method = m.get("id"), m.get("method")
+        requete = method is not None and isinstance(mid, (str, int))
+        while not linked.is_set():
+            if panne:
+                if requete:
+                    emit(erreur(mid, pas_envoye(panne)))
+                return
+            try:
+                await asyncio.wait_for(linked.wait(), 0.2)
+            except asyncio.TimeoutError:
+                pass
+        if requete:
+            inflight[mid] = method
+            if method == "initialize":
+                init = m
+        elif method == "notifications/cancelled":
+            rid = dico(m.get("params")).get("requestId")
+            if isinstance(rid, (str, int)):
+                inflight.pop(rid, None)
+        try:
+            link.write((json.dumps(m) + "\n").encode())
+            await link.drain()
+        except OSError:
+            pass                 # down() voit la coupure et répond aux appels
+
+    async def down():
+        nonlocal link, panne
+        coupe = time.monotonic()
+        while True:
+            try:
+                s = await asyncio.to_thread(ensure_daemon)
+                reader, w = await asyncio.open_unix_connection(sock=s, limit=LIMIT_RELAIS)
+            except OSError as e:
+                if isinstance(e, Arrete) or time.monotonic() - coupe > UNREACHABLE:
+                    if panne != str(e):
+                        log("client : démon injoignable :", e)
+                    panne = str(e)
+                await asyncio.sleep(1)
+                continue
+            panne = replay = None
+            if init is not None:
+                replay = None if init["id"] in inflight else f"rejoue-{os.getpid()}"
+                w.write((json.dumps({**init, "id": replay or init["id"]}) + "\n").encode())
+            link = w
+            linked.set()
+            try:
+                while line := await reader.readline():
+                    msg = json.loads(line)
+                    if "method" not in msg:
+                        if replay is not None and msg.get("id") == replay:
+                            # Nouveau démon, peut-être un autre Studio : relire les outils.
+                            for m in listes_changees(dico(msg.get("result")).get("capabilities")):
+                                emit(m)
+                            continue
+                        inflight.pop(msg.get("id"), None)
+                    ecrire(line)
+            except (ConnectionError, ValueError) as e:
+                log("client : lecture interrompue :", e)
+            linked.clear()
+            w.close()
+            coupe = time.monotonic()
+            log("client : démon perdu, reconnexion")
+            for mid, method in list(inflight.items()):
+                if init is not None and mid == init["id"]:
+                    continue     # initialize jamais répondu : renvoyé avec son id
+                emit(erreur(mid, perdu(method, T("Le pont a redémarré", "The bridge restarted"))))
+                del inflight[mid]
+            await asyncio.sleep(0.3)
+
+    tasks = [asyncio.create_task(up()), asyncio.create_task(down())]
+    done, _ = await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
+    for t in done:
+        if t.exception():
+            log("client : arrêt sur erreur :", repr(t.exception()))
+    os._exit(0)                  # ne pas attendre un ensure_daemon en cours
+
+
+# --------------------------------------------------------------- commandes ---
+def oublier(chemin):
+    try:
+        os.unlink(chemin)
+    except OSError:
+        pass
+
+
+def demon_vivant():
+    """Le verrou fait foi : un vieux fichier pid peut désigner un autre programme."""
+    try:
+        with open(SOCK + ".lock", "a") as f:
+            fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        return False
+    except OSError:
+        return True
+
+
+def demander(method, delai=8):
+    """Question au démon par son socket ; None s'il ne sait pas répondre."""
+    try:
+        with connect() as s:
+            s.settimeout(delai)
+            s.sendall((json.dumps({"jsonrpc": "2.0", "id": 1, "method": method}) + "\n").encode())
+            with s.makefile("rb") as f:
+                for line in f:
+                    msg = json.loads(line)
+                    if msg.get("id") == 1 and "method" not in msg:
+                        return msg.get("result")
+    except (OSError, ValueError):
+        pass
+    return None
+
+
+def etat():
+    if not demon_vivant():
+        return {"running": False, "version": VERSION, "stopped": os.path.exists(ARRET)}
+    return demander("bridge/status") or {"running": True, "version": None}
+
+
+def cmd_start():
+    oublier(ARRET)
+    ensure_daemon().close()
+
+
+def lire_pid():
+    try:
+        with open(PIDFILE) as f:
+            return int(f.read())
+    except (OSError, ValueError):
+        return None
+
+
+def cmd_stop(definitif=True):
+    if definitif:
+        open(ARRET, "w").close()
+    if not demon_vivant():
+        return True
+    pid = lire_pid()
+    try:
+        os.kill(pid, signal.SIGTERM)
+    except (OSError, TypeError):
+        return False
+    for _ in range(100):
+        # À --restart, une session a pu déjà relancer un démon neuf.
+        if not demon_vivant() or lire_pid() not in (None, pid):
+            return True
+        time.sleep(0.1)
+    return False
+
+
+def cmd_restart():
+    ok = cmd_stop(definitif=False)
+    cmd_start()
+    return ok
+
+
+def duree(depuis):
+    m = int(max(0, time.time() - depuis) // 60)
+    return f"{m // 60} h {m % 60:02d}" if m >= 60 else f"{m} min"
+
+
+def afficher_etat():
+    e = etat()
+    if not e["running"]:
+        print(T("démon arrêté", "daemon stopped"))
+        return
+    if not e.get("studiomcp"):
+        print(T("démon actif, mais d'une autre version ou occupé : pas de détails "
+                "(--restart pour le mettre à jour)",
+                "daemon running, but busy or another version: no details (--restart to update it)"))
+        return
+    m, s = e["studiomcp"], e["studio"]
+    print(T("démon actif", "daemon running"),
+          f"pid={e['pid']} version={e['version']} ({duree(e['since'])})")
+    noms = {"ready": T("prêt", "ready"), "starting": T("démarre", "starting"),
+            "waiting": T("attend une première session", "waiting for a first session"),
+            "retrying": T("en panne, relance en cours", "failed, retrying")}
+    print("StudioMCP :", noms[m["state"]] + (f" - {m['error']}" if m["error"] else ""))
+    if s["places"]:
+        studio = T("connecté", "connected") + " - " + ", ".join(s["places"])
+    elif s["running"]:
+        studio = T("ouvert, pas encore connecté", "open, not connected yet")
+    else:
+        studio = T("fermé", "closed")
+    print("Studio    :", studio)
+    print("Sessions  :", len(e["sessions"]))
+    for x in e["sessions"]:
+        print(f"  {x['name']} {x['version']} - {duree(x['since'])}, {x['calls']}",
+              T("appels", "calls") + (f", {x['pending']} " + T("en cours", "running")
+                                      if x["pending"] else ""))
+    print(T("Journal   :", "Log       :"), LOG)
+
+
+# --------------------------------------------------------------- interface ---
+PAGE = r"""<!DOCTYPE html>
+<html lang="fr"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Studio MCP Bridge</title>
+<style>
+:root{color-scheme:light dark;--fond:#eef1f4;--carte:#fff;--texte:#18212b;--doux:#566372;--trait:#d3dae1;--ok:#14794a;--attente:#946000;--panne:#b3261e;--accent:#1c5fc4;--surbtn:#fff}
+@media(prefers-color-scheme:dark){:root{--fond:#12171d;--carte:#1b222b;--texte:#e6ebf0;--doux:#9aa7b5;--trait:#313c48;--ok:#4cc38a;--attente:#e5ae3f;--panne:#ff8a80;--accent:#7fb0ff;--surbtn:#10151b}}
+*,::before,::after{box-sizing:border-box}
+body{margin:0;background:var(--fond);color:var(--texte);font:16px/1.5 system-ui,sans-serif}
+main{max-width:860px;margin:0 auto;padding:32px 20px 56px}
+header{display:flex;justify-content:space-between;gap:16px;color:var(--doux);font-size:14px}
+h1{font-size:28px;line-height:1.2;margin:24px 0 6px;text-wrap:balance}
+#aide{margin:0 0 28px;color:var(--doux);max-width:62ch;overflow-wrap:anywhere}
+h2{font-size:17px;margin:36px 0 10px}
+.chaine{list-style:none;margin:0;padding:0;display:grid;grid-template-columns:repeat(4,1fr)}
+.chaine li{position:relative;padding:28px 12px 0 0;min-width:0}
+.chaine li::before{content:"";position:absolute;top:0;left:0;width:16px;height:16px;border-radius:50%;border:3px solid var(--c);background:var(--fond);z-index:1}
+.chaine li[data-e=ok]::before{background:var(--c)}
+.chaine li:not(:last-child)::after{content:"";position:absolute;top:7px;left:16px;right:0;border-top:2px dashed var(--trait)}
+.chaine li.lie:not(:last-child)::after{border-top:2px solid var(--ok)}
+.chaine b{display:block}.chaine span{display:block;font-size:14px;color:var(--c);overflow-wrap:anywhere}
+[data-e=ok]{--c:var(--ok)}[data-e=attente]{--c:var(--attente)}[data-e=panne]{--c:var(--panne)}[data-e=off]{--c:var(--doux)}
+.actions{display:flex;flex-wrap:wrap;gap:10px;margin-top:28px}
+button{font:inherit;font-size:15px;padding:8px 14px;border-radius:7px;border:1px solid var(--trait);background:var(--carte);color:var(--texte);cursor:pointer}
+button:hover{border-color:var(--accent)}button:focus-visible,summary:focus-visible{outline:2px solid var(--accent);outline-offset:2px}
+button:disabled{opacity:.5;cursor:default}
+button.principal{background:var(--accent);border-color:var(--accent);color:var(--surbtn)}
+#retour{min-height:24px;margin:10px 0 0;font-size:14px;color:var(--doux)}
+.large{overflow-x:auto;background:var(--carte);border:1px solid var(--trait);border-radius:9px}
+table{border-collapse:collapse;width:100%;font-size:15px}
+th,td{text-align:left;padding:9px 14px;white-space:nowrap}th{font-weight:500;color:var(--doux);font-size:14px}
+tbody tr{border-top:1px solid var(--trait)}.n{text-align:right;font-variant-numeric:tabular-nums}
+pre{margin:0;padding:12px 14px;font:13px/1.55 ui-monospace,monospace;overflow:auto}
+#journal{max-height:340px}
+summary{cursor:pointer;font-weight:600;font-size:17px;margin:36px 0 10px}
+.rang{display:flex;justify-content:space-between;align-items:center;gap:12px;margin:14px 0 6px;font-size:14px;color:var(--doux)}
+[hidden]{display:none!important}
+@media(max-width:600px){.chaine{grid-template-columns:1fr}.chaine li{padding:0 0 22px 30px}.chaine li::before{top:4px}.chaine li:not(:last-child)::after,.chaine li.lie:not(:last-child)::after{top:20px;bottom:-4px;left:7px;right:auto;border-top:0;border-left:2px dashed var(--trait)}.chaine li.lie:not(:last-child)::after{border-left:2px solid var(--ok)}h1{font-size:24px}}
+</style></head><body><main>
+<header><span>Studio MCP Bridge</span><span id="version"></span></header>
+<div aria-live="polite"><h1 id="titre">…</h1><p id="aide"></p></div>
+<ol class="chaine" id="chaine"></ol>
+<div class="actions">
+<button id="start" class="principal" hidden></button>
+<button id="rmcp" hidden></button><button id="restart" hidden></button><button id="stop" hidden></button>
+</div><p id="retour" role="status"></p>
+<section id="bloc-sessions" hidden><h2 id="t-sessions"></h2>
+<div class="large"><table><thead><tr id="tetes"></tr></thead><tbody id="sessions"></tbody></table></div></section>
+<details id="d-config"><summary id="t-config"></summary>
+<div class="rang"><span>Claude Code</span><button data-copie="c1"></button></div><div class="large"><pre id="c1"></pre></div>
+<div class="rang"><span id="t-autres"></span><button data-copie="c2"></button></div><div class="large"><pre id="c2"></pre></div></details>
+<details id="d-journal"><summary id="t-journal"></summary><div class="large"><pre id="journal" tabindex="0"></pre></div></details>
+</main><script>
+const fr=navigator.language.toLowerCase().startsWith("fr"),T=(a,b)=>fr?a:b,$=i=>document.getElementById(i),jeton=location.hash.slice(1);
+document.documentElement.lang=fr?"fr":"en";
+$("start").textContent=T("Démarrer le pont","Start the bridge");$("rmcp").textContent=T("Relancer StudioMCP","Restart StudioMCP");
+$("restart").textContent=T("Redémarrer le pont","Restart the bridge");$("stop").textContent=T("Arrêter le pont","Stop the bridge");
+$("t-sessions").textContent=T("Sessions connectées","Connected sessions");$("t-config").textContent=T("Brancher une IA","Connect an AI client");
+$("t-autres").textContent=T("Autres clients MCP (JSON)","Other MCP clients (JSON)");$("t-journal").textContent=T("Journal","Log");
+for(const[t,n]of[[T("Client","Client"),0],[T("Connecté depuis","Connected for"),0],[T("Appels","Calls"),1],[T("En cours","Running"),1]]){const h=document.createElement("th");h.textContent=t;if(n)h.className="n";$("tetes").append(h)}
+const api=async(p,m="GET")=>{const r=await fetch("/api/"+p,{method:m,headers:{"X-Token":jeton}});const j=await r.json();if(!r.ok)throw Object.assign(new Error(j.error||r.status),{code:r.status});return j};
+const duree=s=>{const m=Math.max(0,Math.floor((Date.now()/1000-s)/60));return m>=60?`${Math.floor(m/60)} h ${String(m%60).padStart(2,"0")}`:`${m} min`};
+let occupe=false,encours=0;
+function voir(e){
+ const on=e.running,d=on&&e.studiomcp,m=d||{},s=on&&e.studio||{},n=(e.sessions||[]).length,pl=s.places||[];
+ encours=(e.sessions||[]).reduce((a,x)=>a+x.pending,0);
+ $("version").textContent=e.version?"v"+e.version:"";
+ let t,a="";
+ if(!on){t=T("Le pont est arrêté","The bridge is stopped");a=T("Démarre-le ici, ou ouvre une session d'IA : elle le démarre toute seule.","Start it here, or open an AI session: it starts the bridge by itself.")}
+ else if(!d){t=T("Le pont tourne, mais ne donne pas son état","The bridge runs but gives no status");a=T("Une autre version tourne sans doute encore. Redémarre le pont pour le mettre à jour.","Another version is probably still running. Restart the bridge to update it.")}
+ else if(m.state=="retrying"){t=T("StudioMCP ne démarre pas","StudioMCP is not starting");a=(m.error||"")+T(". Le pont réessaie tout seul.",". The bridge keeps trying.")}
+ else if(m.state=="waiting"){t=T("Prêt, en attente d'une IA","Ready, waiting for an AI");a=T("Ouvre une session dans ton client MCP pour établir la connexion.","Open a session in your MCP client to connect.")}
+ else if(m.state=="starting"){t=T("StudioMCP démarre","StudioMCP is starting");a=T("Le premier lancement peut prendre une minute ou deux.","The first start can take a minute or two.")}
+ else if(pl.length){t=n?T("Tout est connecté","Everything is connected"):T("Studio est connecté, aucune IA ouverte","Studio is connected, no AI session open");a=pl.join(", ")}
+ else if(s.running){t=T("Studio est ouvert, mais pas encore connecté","Studio is open but not connected yet");a=T("Ouvre une place, et vérifie que le serveur MCP est activé dans l'Assistant de Studio.","Open a place, and check that the MCP server is enabled in Studio's Assistant.")}
+ else{t=T("Il ne manque que Roblox Studio","Only Roblox Studio is missing");a=T("Lance Studio avec Vinegar et ouvre une place.","Start Studio with Vinegar and open a place.")}
+ if($("titre").textContent!=t)$("titre").textContent=t;if($("aide").textContent!=a)$("aide").textContent=a;
+ const pret=m.state=="ready";
+ const L=[[T("Sessions d'IA","AI sessions"),n?"ok":"off",n?T(n+(n>1?" ouvertes":" ouverte"),n+" open"):T("aucune","none"),n>0],
+ [T("Pont","Bridge"),on?"ok":"off",on?(e.since?T("actif, ","up ")+duree(e.since):T("actif","running")):T("arrêté","stopped"),pret],
+ ["StudioMCP",{ready:"ok",starting:"attente",waiting:"attente",retrying:"panne"}[m.state]||"off",{ready:T("prêt","ready"),starting:T("démarre","starting"),waiting:T("en attente","waiting"),retrying:T("en panne","failed")}[m.state]||T(on?"inconnu":"arrêté",on?"unknown":"stopped"),pl.length>0],
+ ["Roblox Studio",pl.length?"ok":s.running?"attente":"off",pl.length?T(pl.length>1?pl.length+" places":"connecté",pl.length>1?pl.length+" places":"connected"):s.running?T("ouvert, non connecté","open, not connected"):d?T("fermé","closed"):T("inconnu","unknown"),false]];
+ $("chaine").replaceChildren(...L.map(([nom,et,txt,lie])=>{const l=document.createElement("li"),b=document.createElement("b"),x=document.createElement("span");l.dataset.e=et;if(lie)l.className="lie";b.textContent=nom;x.textContent=txt;l.append(b,x);return l}));
+ $("start").hidden=on;$("restart").hidden=$("stop").hidden=!on;$("rmcp").hidden=!d;
+ $("bloc-sessions").hidden=!n;
+ $("sessions").replaceChildren(...(e.sessions||[]).map(x=>{const r=document.createElement("tr");[[x.name+" "+x.version,0],[duree(x.since),0],[x.calls,1],[x.pending,1]].forEach(([v,k])=>{const c=document.createElement("td");c.textContent=v;if(k)c.className="n";r.append(c)});return r}));
+ const q="'"+e.command.replaceAll("'","'\\''")+"'",c=/^[\w@%+=:,./-]+$/.test(e.command)?e.command:q;
+ const c1="claude mcp add -s user roblox-studio -- "+c,c2=JSON.stringify({mcpServers:{"roblox-studio":{command:e.command}}},null,2);
+ if($("c1").textContent!=c1){$("c1").textContent=c1;$("c2").textContent=c2}
+}
+async function journal(){if(!$("d-journal").open)return;const j=$("journal"),bas=j.scrollTop+j.clientHeight>=j.scrollHeight-20,{text}=await api("log");if(j.textContent!=text){j.textContent=text||T("Vide pour l'instant.","Empty for now.");if(bas)j.scrollTop=j.scrollHeight}}
+async function tour(){try{voir(await api("status"));await journal();document.querySelectorAll(".actions button").forEach(b=>b.disabled=occupe)}
+catch(x){$("titre").textContent=T("Cette page n'est plus reliée au pont","This page lost its link to the bridge");$("aide").textContent=T("Relance l'interface avec : studio-mcp-bridge --ui","Open the interface again with: studio-mcp-bridge --ui");$("chaine").replaceChildren();document.querySelectorAll(".actions button").forEach(b=>b.disabled=true)}}
+async function boucle(){await tour();setTimeout(boucle,2000)}
+for(const[id,p,q]of[["start","start",0],["rmcp","restart-studiomcp",1],["restart","restart",1],["stop","stop",1]])$(id).onclick=async()=>{
+ if(q&&encours&&!confirm(T(`${encours} appel(s) en cours seront interrompus. Continuer ?`,`${encours} running call(s) will be interrupted. Continue?`)))return;
+ occupe=true;document.querySelectorAll(".actions button").forEach(b=>b.disabled=true);$("retour").textContent=$(id).textContent+"…";
+ try{await api(p,"POST");$("retour").textContent=$(id).textContent+T(" : fait."," : done.")}catch(x){$("retour").textContent=T("Échec : ","Failed: ")+x.message}
+ occupe=false;await tour()};
+document.querySelectorAll("[data-copie]").forEach(b=>{const t=T("Copier","Copy");b.textContent=t;b.onclick=async()=>{await navigator.clipboard.writeText($(b.dataset.copie).textContent);b.textContent=T("Copié","Copied");setTimeout(()=>b.textContent=t,1500)}});
+$("d-journal").ontoggle=()=>journal().then(()=>{$("journal").scrollTop=$("journal").scrollHeight}).catch(()=>{});
+boucle();
+</script></body></html>
+"""
+
+
+class Interface(http.server.BaseHTTPRequestHandler):
+    """Page locale. Protégée par un jeton (les autres comptes du PC peuvent
+    aussi joindre 127.0.0.1) et par l'en-tête Host (sites web malveillants)."""
+    jeton = ""
+    vu = 0.0
+
+    def log_message(self, *a):
+        pass
+
+    def repondre(self, code, corps, genre="application/json"):
+        data = corps.encode() if isinstance(corps, str) else json.dumps(corps).encode()
+        self.send_response(code)
+        self.send_header("Content-Type", genre + "; charset=utf-8")
+        self.send_header("Content-Length", str(len(data)))
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header("Referrer-Policy", "no-referrer")
+        self.send_header("Content-Security-Policy",
+                         "default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; "
+                         "connect-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'")
+        self.end_headers()
+        self.wfile.write(data)
+
+    def autorise(self):
+        port = self.server.server_address[1]
+        if self.headers.get("Host") not in (f"127.0.0.1:{port}", f"localhost:{port}"):
+            self.repondre(403, {"error": "host"})
+            return False
+        if self.path == "/" and self.command == "GET":
+            return True          # la page seule ne contient rien de privé
+        if not hmac.compare_digest((self.headers.get("X-Token") or "").encode(),
+                                   self.jeton.encode()):
+            self.repondre(403, {"error": "token"})
+            return False
+        Interface.vu = time.monotonic()
+        return True
+
+    def do_GET(self):
+        if not self.autorise():
+            return
+        if self.path == "/":
+            self.repondre(200, PAGE, "text/html")
+        elif self.path == "/api/status":
+            self.repondre(200, {**etat(), "command": os.path.abspath(__file__), "log": LOG})
+        elif self.path == "/api/log":
+            self.repondre(200, {"text": fin_log()})
+        else:
+            self.repondre(404, {"error": "404"})
+
+    def do_POST(self):
+        if not self.autorise():
+            return
+        action = {"/api/start": cmd_start, "/api/stop": cmd_stop, "/api/restart": cmd_restart,
+                  "/api/restart-studiomcp": lambda: demander("bridge/restart-studiomcp")
+                  }.get(self.path)
+        if action is None:
+            self.repondre(404, {"error": "404"})
+            return
+        try:
+            ok = action() is not False
+            self.repondre(200 if ok else 500, {"ok": ok})
+        except OSError as e:
+            self.repondre(500, {"error": str(e)})
+
+
+def interface(ouvrir=True):
+    Interface.jeton = secrets.token_urlsafe(24)
+    Interface.vu = time.monotonic()
+    srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Interface)
+    srv.daemon_threads = True
+    url = f"http://127.0.0.1:{srv.server_address[1]}/#{Interface.jeton}"
+    print(T("Interface :", "Interface:"), url, flush=True)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    if ouvrir:
+        threading.Thread(target=webbrowser.open, args=(url,), daemon=True).start()
+    try:                         # se ferme seule quand la page est fermée
+        while time.monotonic() - Interface.vu < 180:
+            time.sleep(1)
+    except KeyboardInterrupt:
+        pass
+
+
+def main():
+    os.makedirs(os.path.dirname(LOG), exist_ok=True)
+    args = sys.argv[1:]
+    arg = args[0] if args else ""
+    if arg == "":
+        asyncio.run(client_main())
+    elif arg == "--daemon":
+        asyncio.run(daemon_main())
+    elif arg == "--ui":
+        interface("--no-browser" not in args)
+    elif arg == "--status":
+        if "--json" in args:
+            print(json.dumps(etat(), ensure_ascii=False, indent=2))
+        else:
+            afficher_etat()
+    elif arg in ("--start", "--stop", "--restart"):
+        try:
+            ok = {"--start": cmd_start, "--stop": cmd_stop, "--restart": cmd_restart}[arg]()
+        except OSError as e:
+            sys.exit(str(e))
+        if ok is False:
+            sys.exit(T("le démon ne s'arrête pas", "the daemon does not stop"))
+        print(T("démon arrêté", "daemon stopped") if arg == "--stop"
+              else T("démon démarré", "daemon started"))
+    elif arg == "--version":
+        print(VERSION)
+    else:
+        print(__doc__.strip())
+        sys.exit(0 if arg in ("-h", "--help") else 2)
+
+
+if __name__ == "__main__":
+    main()
